@@ -1,104 +1,114 @@
+import gc
+import hashlib
+import json
 import network
+import os
 import socket
 import struct
 import time
-import json
-import os
-import hashlib
-import random
-import ubinascii
-import ntptime
+from cryptolib import aes
 
-import coap_lite
-from aes_gcm import gcm_encrypt, gcm_decrypt
+# --- CONFIGURATION ---
+WIFI_SSID = "YOUR__WIFI_SSID"
+WIFI_PASS = "YOUR_WIFI_PASSWORD"
 
+BULB_IP = "192.168.0.100"
+DEVICE_ID = "YOUR_DEVICE_ID"
+LOCAL_KEY = b"YOUR__KEY"
 
-# =====================================================
-# NETWORK & AGGREGATOR CONFIGURATION
-# =====================================================
-
-SSID = "TP-Link_FC93"
-PASSWORD = "21745638"
-
-# Cluster-2 subnet
-STATIC_IP = "192.168.0.225"
-SUBNET_MASK = "255.255.255.0"
-GATEWAY = "192.168.0.1"
-DNS_SERVER = "192.168.0.1"
-
-AGGREGATOR_IP = "192.168.0.23"
-COAP_PORT = 5683
-COAP_PATH = "telemetry"
-
-
-# =====================================================
-# DEVICE & TUYA BULB CONFIGURATION
-# =====================================================
-
-DEVICE_ID = "pico_c2_bulb_01"
-CLUSTER_ID = "SG2"
-DEVICE_TYPE = "smart_bulb"
-
-BULB_IP = "192.168.0.104"
-TUYA_DEV_ID = "ebb2cc162e0c36064be3je"
-TUYA_LOCAL_KEY = b"9|{ZnKFOLa1!lV{:"
-
-HEARTBEAT_MIN = 2
-HEARTBEAT_MAX = 4
-
-# Fallback epoch if local Aggregator NTP is unreachable
-BASE_EPOCH = 1795704240
+# Base Unix timestamp so offline Pico W sends valid 't' values without NTP
+BASE_EPOCH = 1796900000
 BOOT_MS = time.ticks_ms()
 
 
 def current_epoch():
-    now = time.time()
-    if now > 1700000000:
-        return now
     return BASE_EPOCH + (time.ticks_diff(time.ticks_ms(), BOOT_MS) // 1000)
 
 
-# =====================================================
-# WIFI + STATIC IP
-# =====================================================
+# --- PURE-PYTHON AES-128-GCM ---
+def _ghash(h, aad, ct):
+    def mul(x, y):
+        z = 0
+        for i in range(127, -1, -1):
+            if (y >> i) & 1:
+                z ^= x
+            x = (x >> 1) ^ (0xE1000000000000000000000000000000 if x & 1 else 0)
+        return z
 
-wlan = network.WLAN(network.STA_IF)
-wlan.active(True)
+    def blocks(data):
+        rem = len(data) % 16
+        if rem:
+            data += b"\x00" * (16 - rem)
+        for i in range(0, len(data), 16):
+            yield int.from_bytes(data[i:i + 16], "big")
 
-
-def ensure_wifi():
-    if wlan.isconnected():
-        return
-    wlan.ifconfig((STATIC_IP, SUBNET_MASK, GATEWAY, DNS_SERVER))
-    print("Connecting to Cluster-2 WiFi...")
-    wlan.connect(SSID, PASSWORD)
-    while not wlan.isconnected():
-        time.sleep(0.5)
-    print("WiFi Connected:", wlan.ifconfig())
-
-
-ensure_wifi()
-
-
-# =====================================================
-# NTP (local aggregator only, no internet available)
-# =====================================================
-
-try:
-    ntptime.host = AGGREGATOR_IP
-    ntptime.settime()
-    print("RTC synchronized using local Aggregator NTP")
-except Exception as e:
-    print("NTP unavailable, using fallback epoch:", e)
+    y = 0
+    for b in blocks(aad):
+        y = mul(y ^ b, h)
+    for b in blocks(ct):
+        y = mul(y ^ b, h)
+    len_block = ((len(aad) * 8) << 64) | (len(ct) * 8)
+    y = mul(y ^ len_block, h)
+    return y.to_bytes(16, "big")
 
 
-DEVICE_MAC = ubinascii.hexlify(wlan.config("mac"), ":").decode()
-print("Device ID:", DEVICE_ID, "| IP:", STATIC_IP, "| MAC:", DEVICE_MAC)
+def gcm_encrypt(key, iv, plaintext, aad=b""):
+    cipher = aes(key, 1)  # AES-128-ECB
+    h = int.from_bytes(cipher.encrypt(b"\x00" * 16), "big")
+    j0 = iv + b"\x00\x00\x00\x01"
+    s0 = cipher.encrypt(j0)
+
+    ct = bytearray()
+    counter = 2
+    for i in range(0, len(plaintext), 16):
+        block = plaintext[i:i + 16]
+        ctr_block = iv + struct.pack(">I", counter)
+        keystream = cipher.encrypt(ctr_block)
+        for a, b in zip(block, keystream):
+            ct.append(a ^ b)
+        counter += 1
+
+    ct_bytes = bytes(ct)
+    ghash_val = _ghash(h, aad, ct_bytes)
+    tag = bytes(a ^ b for a, b in zip(ghash_val, s0))
+    return ct_bytes, tag
 
 
-# =====================================================
-# TUYA v3.5 CLIENT (READ-ONLY TELEMETRY POLLING)
-# =====================================================
+def gcm_decrypt(key, iv, ciphertext, tag, aad=b""):
+    cipher = aes(key, 1)  # AES-128-ECB
+    h = int.from_bytes(cipher.encrypt(b"\x00" * 16), "big")
+    j0 = iv + b"\x00\x00\x00\x01"
+    s0 = cipher.encrypt(j0)
+
+    ghash_val = _ghash(h, aad, ciphertext)
+    expected_tag = bytes(a ^ b for a, b in zip(ghash_val, s0))
+    if tag != expected_tag:
+        raise ValueError("GCM authentication tag mismatch")
+
+    pt = bytearray()
+    counter = 2
+    for i in range(0, len(ciphertext), 16):
+        block = ciphertext[i:i + 16]
+        ctr_block = iv + struct.pack(">I", counter)
+        keystream = cipher.encrypt(ctr_block)
+        for a, b in zip(block, keystream):
+            pt.append(a ^ b)
+        counter += 1
+    return bytes(pt)
+
+
+# --- NETWORK & CRYPTO HELPERS ---
+def connect_wifi(ssid, password):
+    wlan = network.WLAN(network.STA_IF)
+    wlan.active(True)
+    if not wlan.isconnected():
+        print("Connecting to Wi-Fi...")
+        wlan.connect(ssid, password)
+        while not wlan.isconnected():
+            time.sleep(0.5)
+    print("Connected! Pico IP:", wlan.ifconfig()[0])
+    return wlan
+
 
 def hmac_sha256(key, msg):
     block_size = 64
@@ -110,6 +120,7 @@ def hmac_sha256(key, msg):
     return hashlib.sha256(o_key + hashlib.sha256(i_key + msg).digest()).digest()
 
 
+# --- TUYA v3.5 CONTROLLER ---
 class TuyaV35Bulb:
     def __init__(self, ip, dev_id, local_key):
         self.ip = ip
@@ -118,15 +129,6 @@ class TuyaV35Bulb:
         self.sock = None
         self.seq = 1
         self.session_key = None
-
-    def close(self):
-        self.session_key = None
-        if self.sock:
-            try:
-                self.sock.close()
-            except Exception:
-                pass
-            self.sock = None
 
     def _pack_frame(self, cmd, payload, key):
         iv = os.urandom(12)
@@ -140,135 +142,101 @@ class TuyaV35Bulb:
         start = raw.find(b"\x00\x00\x66\x99")
         if start == -1 or len(raw) < start + 46:
             raise ValueError("Invalid v3.5 frame")
-        header = raw[start + 4 : start + 18]
+        header = raw[start + 4:start + 18]
         _, _, _, _, enc_len = struct.unpack(">BBIII", header)
         frame_end = start + 18 + enc_len
-        if len(raw) < frame_end:
-            raise ValueError("Truncated v3.5 frame")
-        iv = raw[start + 18 : start + 30]
-        ct = raw[start + 30 : frame_end - 16]
-        tag = raw[frame_end - 16 : frame_end]
+        iv = raw[start + 18:start + 30]
+        ct = raw[start + 30:frame_end - 16]
+        tag = raw[frame_end - 16:frame_end]
         return gcm_decrypt(key, iv, ct, tag, aad=header)
 
-    def connect(self):
-        self.close()
-        self.sock = socket.socket()
-        self.sock.settimeout(3.0)
-        self.sock.connect((self.ip, 6668))
-        self.seq = 1
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+        self.session_key = None
 
-        # Step A: Client Nonce (Cmd 0x03)
-        client_nonce = os.urandom(16)
-        self.sock.send(self._pack_frame(0x03, client_nonce, self.local_key))
+    def connect(self, retries=5, retry_delay=3):
+        for attempt in range(1, retries + 1):
+            try:
+                self.close()
+                self.sock = socket.socket()
+                self.sock.settimeout(5.0)
+                self.sock.connect((self.ip, 6668))
+                self.seq = 1
 
-        # Step B: Device Nonce + HMAC (Cmd 0x04)
-        resp = self.sock.recv(1024)
-        dec = self._unpack_frame(resp, self.local_key)
-        body = dec[4:] if len(dec) >= 52 else dec
-        dev_nonce = body[:16]
-        dev_hmac = body[16:48]
+                # Step A: Send Client Nonce (Cmd 0x03)
+                client_nonce = os.urandom(16)
+                self.sock.send(self._pack_frame(0x03, client_nonce, self.local_key))
 
-        if hmac_sha256(self.local_key, client_nonce) != dev_hmac:
-            raise ValueError("Device HMAC verification failed")
+                # Step B: Receive Device Nonce + HMAC (Cmd 0x04)
+                resp = self.sock.recv(1024)
+                dec = self._unpack_frame(resp, self.local_key)
+                body = dec[4:] if len(dec) >= 52 else dec
+                dev_nonce = body[:16]
+                dev_hmac = body[16:48]
 
-        # Step C: Client HMAC (Cmd 0x05)
-        client_hmac = hmac_sha256(self.local_key, dev_nonce)
-        self.sock.send(self._pack_frame(0x05, client_hmac, self.local_key))
+                if hmac_sha256(self.local_key, client_nonce) != dev_hmac:
+                    raise ValueError("Device HMAC verification failed")
 
-        # Step D: Derive Session Key
-        xor_nonce = bytes(a ^ b for a, b in zip(client_nonce, dev_nonce))
-        ct_key, _ = gcm_encrypt(self.local_key, client_nonce[:12], xor_nonce)
-        self.session_key = ct_key[:16]
-        time.sleep(0.1)
-        print("Tuya v3.5 Session Established with", self.ip)
+                # Step C: Send Device Nonce HMAC (Cmd 0x05)
+                client_hmac = hmac_sha256(self.local_key, dev_nonce)
+                self.sock.send(self._pack_frame(0x05, client_hmac, self.local_key))
 
-    def _query_cmd(self, cmd, payload_dict):
-        v35_payload = b"3.5" + (b"\x00" * 12) + json.dumps(payload_dict).encode("utf-8")
-        self.sock.send(self._pack_frame(cmd, v35_payload, self.session_key))
+                # Step D: Derive Session Key
+                xor_nonce = bytes(a ^ b for a, b in zip(client_nonce, dev_nonce))
+                ct_key, _ = gcm_encrypt(self.local_key, client_nonce[:12], xor_nonce)
+                self.session_key = ct_key[:16]
+                time.sleep(0.1)
+                gc.collect()
+                print("Tuya v3.5 Session Established!")
+                return
+            except Exception as e:
+                print("Connect attempt", attempt, "failed:", e)
+                self.close()
+                time.sleep(retry_delay)
+        raise RuntimeError("Could not connect to bulb after retries")
 
-        raw = self.sock.recv(1024)
-        dec = self._unpack_frame(raw, self.session_key)
-        json_start = dec.find(b"{")
-        if json_start == -1:
-            raise ValueError("No JSON payload in bulb response")
-
-        parsed = json.loads(dec[json_start:].decode("utf-8"))
-        return parsed.get("dps", parsed.get("data", {}).get("dps", {}))
-
-    def get_dps(self):
+    def set_dps(self, dps_dict):
         if not self.session_key:
             self.connect()
 
-        # Try full DP_QUERY (0x0A) first to retrieve all DPs (20, 21, 22, 23, 24)
-        query_obj = {
-            "gwId": self.dev_id,
-            "devId": self.dev_id,
-            "uid": self.dev_id,
-            "t": str(current_epoch()),
+        payload_obj = {
+            "protocol": 5,
+            "t": current_epoch(),
+            "data": {"dps": dps_dict},
         }
-        dps = self._query_cmd(0x0A, query_obj)
+        raw_json = json.dumps(payload_obj).encode("utf-8")
 
-        # Fallback to DP_QUERY_NEW (0x10) if 0x0A returned an empty dict
-        if not dps:
-            dps = self._query_cmd(0x10, {})
+        # Prepend required 15-byte Tuya v3.5 version header
+        v35_payload = b"3.5" + (b"\x00" * 12) + raw_json
+        frame = self._pack_frame(0x0D, v35_payload, self.session_key)
 
-        return dps
+        try:
+            self.sock.send(frame)
+            ack = self.sock.recv(1024)
+            print("ACK received:", len(ack), "bytes")
+        except OSError as e:
+            print("Socket error, reconnecting:", e)
+            self.connect()
+            frame = self._pack_frame(0x0D, v35_payload, self.session_key)
+            self.sock.send(frame)
+            ack = self.sock.recv(1024)
+            print("ACK received after reconnect:", len(ack), "bytes")
+        finally:
+            gc.collect()
 
 
-# =====================================================
-# MAIN TELEMETRY LOOP (BULB -> PICO -> PI AGGREGATOR)
-# =====================================================
+# --- MAIN DEMO ---
+if __name__ == "__main__":
+    connect_wifi(WIFI_SSID, WIFI_PASS)
 
-coap_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-aggregator_addr = (AGGREGATOR_IP, COAP_PORT)
-bulb = TuyaV35Bulb(BULB_IP, TUYA_DEV_ID, TUYA_LOCAL_KEY)
+    bulb = TuyaV35Bulb(BULB_IP, DEVICE_ID, LOCAL_KEY)
+    bulb.connect()
 
-# Retain last known state; default brightness to 100% when bulb is on if DP 22 is omitted
-last_bulb_on = False
-last_brightness = 100
-last_mode = "white"
-seq = 0
-
-while True:
-    try:
-        ensure_wifi()
-        seq += 1
-
-        dps = bulb.get_dps()
-
-        # DP "20": Power (bool), DP "21": Mode ("white"/"colour"), DP "22": Brightness (10..1000)
-        if "20" in dps:
-            last_bulb_on = bool(dps["20"])
-        if "21" in dps:
-            last_mode = dps["21"]
-        if "22" in dps:
-            # Scale Tuya 10-1000 brightness down to 1-100%
-            last_brightness = max(1, min(100, round(int(dps["22"]) / 10)))
-
-        effective_brightness = last_brightness if last_bulb_on else 0
-
-        data = {
-            "device_id": DEVICE_ID,
-            "cluster_id": CLUSTER_ID,
-            "device_ip": STATIC_IP,
-            "mac": DEVICE_MAC,
-            "seq": seq,
-            "send_time": current_epoch(),
-            "device_type": DEVICE_TYPE,
-            "protocol": "CoAP",
-            "bulb_state": "on" if last_bulb_on else "off",
-            "mode": last_mode,
-            "brightness": effective_brightness,
-            "raw_dps": dps,
-        }
-
-        payload = json.dumps(data).encode()
-        coap_lite.send_non(coap_sock, aggregator_addr, COAP_PATH, payload)
-        print("Heartbeat (CoAP NON):", data)
-
-    except Exception as e:
-        print("Bulb Poll / CoAP Error:", e)
-        # Force fresh Tuya TCP handshake on next iteration
-        bulb.close()
-
-    time.sleep(random.randint(HEARTBEAT_MIN, HEARTBEAT_MAX))
+    bulb.set_dps({"20": True})                               # Turn ON
+    time.sleep(2)
+    bulb.set_dps({"21": "colour", "24": "000003e803e8"})
