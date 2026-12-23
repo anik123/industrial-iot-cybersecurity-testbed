@@ -44,7 +44,8 @@ Cluster-2 (`SG2`) runs on an isolated, offline subnet (`192.168.0.0/24`) with **
 | **wlan0** | — | Disconnected |
 
 > [!NOTE]
-> The Aggregator (`pi13`), Edge Server (`nano17`), and Archer A6 Router connect through the **TP-Link Omada ES208G** switch. See [`omada-switch-setup.md`]([../omada-switch-setup.md](https://github.com/anik123/industrial-iot-cybersecurity-testbed/blob/main/docs/omada-switch-setup.md)) for switch port-mirroring setup and [`device-list.md`]([../device-list.md](https://github.com/anik123/industrial-iot-cybersecurity-testbed/blob/main/docs/device-list.md)) for the complete IP roster.
+> The Aggregator (`pi13`), Edge Server (`nano17`), and Archer A6 Router connect through the **TP-Link Omada ES208G** switch. See [`omada-switch-setup.md`](../docs/omada-switch-setup.md) for switch port-mirroring setup and [`device-list.md`](../docs/device-list.md) for the complete IP roster. See [`ntp-server-setup.md`](../docs/ntp-server-setup.md) for setup details.
+
 
 ---
 
