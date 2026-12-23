@@ -20,7 +20,7 @@ from aes_gcm import gcm_encrypt, gcm_decrypt
 SSID = "TP-Link_FC93"
 PASSWORD = "21745638"
 
-# Cluster-2 subnet 
+# Cluster-2 subnet
 STATIC_IP = "192.168.0.225"
 SUBNET_MASK = "255.255.255.0"
 GATEWAY = "192.168.0.1"
@@ -182,15 +182,17 @@ class TuyaV35Bulb:
         time.sleep(0.1)
         print("Tuya v3.5 Session Established with", self.ip)
 
-    def _query_cmd(self, cmd, payload_dict):
-        v35_payload = b"3.5" + (b"\x00" * 12) + json.dumps(payload_dict).encode("utf-8")
-        self.sock.send(self._pack_frame(cmd, v35_payload, self.session_key))
+    def _query_cmd(self, cmd, payload_dict, add_header=True):
+        raw_json = json.dumps(payload_dict).encode("utf-8")
+        payload = (b"3.5" + (b"\x00" * 12) + raw_json) if add_header else raw_json
+        self.sock.send(self._pack_frame(cmd, payload, self.session_key))
 
         raw = self.sock.recv(1024)
         dec = self._unpack_frame(raw, self.session_key)
         json_start = dec.find(b"{")
         if json_start == -1:
-            raise ValueError("No JSON payload in bulb response")
+            #print("RAW DEC (cmd", hex(cmd), "):", repr(dec))
+            return {}
 
         parsed = json.loads(dec[json_start:].decode("utf-8"))
         return parsed.get("dps", parsed.get("data", {}).get("dps", {}))
@@ -199,20 +201,37 @@ class TuyaV35Bulb:
         if not self.session_key:
             self.connect()
 
-        # Try full DP_QUERY (0x0A) first to retrieve all DPs (20, 21, 22, 23, 24)
-        query_obj = {
-            "gwId": self.dev_id,
-            "devId": self.dev_id,
-            "uid": self.dev_id,
-            "t": str(current_epoch()),
+        # 1. Tuya v3.5 DP_QUERY_NEW (0x10) with {"data": {"dps": {}}} (no 3.5 header)
+        dps = self._query_cmd(0x10, {"data": {"dps": {}}}, add_header=False)
+        if dps:
+            print("SUCCESS via 0x10 {\"data\":{\"dps\":{}}}")
+            return dps
+
+        # 2. Tuya v3.5 DP_QUERY_NEW (0x10) with protocol 5 wrapper (no 3.5 header)
+        q5 = {"protocol": 5, "t": current_epoch(), "data": {"dps": {}}}
+        dps = self._query_cmd(0x10, q5, add_header=False)
+        if dps:
+            print("SUCCESS via 0x10 protocol:5")
+            return dps
+
+        # 3. UPDATEDPS (0x12) asking the bulb to report DPs 20-24 (no 3.5 header)
+        dps = self._query_cmd(0x12, {"dpId": [20, 21, 22, 23, 24]}, add_header=False)
+        if dps:
+            print("SUCCESS via 0x12 UPDATEDPS")
+            return dps
+
+        # 4. device22-style query via CONTROL_NEW (0x0D) with null DPs (with 3.5 header)
+        q_null = {
+            "protocol": 5,
+            "t": current_epoch(),
+            "data": {"dps": {"20": None, "21": None, "22": None, "23": None, "24": None}},
         }
-        dps = self._query_cmd(0x0A, query_obj)
+        dps = self._query_cmd(0x0D, q_null, add_header=True)
+        if dps:
+            print("SUCCESS via 0x0D null DPs")
+            return dps
 
-        # Fallback to DP_QUERY_NEW (0x10) if 0x0A returned an empty dict
-        if not dps:
-            dps = self._query_cmd(0x10, {})
-
-        return dps
+        return {}
 
 
 # =====================================================
