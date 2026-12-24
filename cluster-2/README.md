@@ -1,5 +1,7 @@
 # Smart Grid Cluster-2 Setup and Execution Guide
 
+[![Watch the video](https://img.youtube.com/vi/3gX7nO9504w/maxresdefault.jpg)](https://www.youtube.com/watch?v=3gX7nO9504w)
+
 ## Overview & IP Assignment Table
 
 Cluster-2 (`SG2`) runs on an isolated, offline subnet (`192.168.0.0/24`) with **9 active telemetry nodes** (plus the Tapo C100 RTSP camera for network-traffic capture): 6 Raspberry Pi Pico W sensor nodes (CoAP), 2 Pico W Tuya v3.5 smart-bulb bridges (CoAP), and 1 R11M smart ring (BLE → MQTT via Raspberry Pi 5).
